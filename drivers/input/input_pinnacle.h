@@ -83,6 +83,7 @@ struct pinnacle_data {
     const struct device *dev;
     struct gpio_callback gpio_cb;
     struct k_work work;
+    struct k_work_delayable btn_timeout_work;
 };
 
 enum pinnacle_sensitivity {

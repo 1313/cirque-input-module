@@ -27,6 +27,10 @@ static int pinnacle_write(const struct device *dev, const uint8_t addr, const ui
 #define NUM_ZIDLE  3
 #define NUM_ZIDLE_PAD 2
 
+// If a button has been pressed with no new data from the chip for this long,
+// attempt recovery: check for missed data, then force-release if the chip is silent.
+#define BTN_RELEASE_TIMEOUT_MS 3000
+
 #if DT_ANY_INST_ON_BUS_STATUS_OKAY(i2c)
 
 static int pinnacle_i2c_seq_read(const struct device *dev, const uint8_t addr, uint8_t *buf,
@@ -448,6 +452,62 @@ static void pinnacle_work_cb(struct k_work *work) {
     } else {
         pinnacle_report_data_rel(dev);
     }
+
+    // Safety net: ensure status is cleared and interrupt is always re-enabled.
+    // The report functions have early-return paths (SPI errors, no SW_DR flag)
+    // that skip the cleanup in pinnacle_send_rel/pinnacle_send_abs, which would
+    // permanently disable the trackpad interrupt and latch the last button state.
+    // This is idempotent with the cleanup in the success path.
+    pinnacle_clear_status(dev);
+    set_int(dev, true);
+
+    // Button release safety net: schedule a watchdog while any button is pressed.
+    // Each successful data read resets the timer. If the chip goes silent for
+    // BTN_RELEASE_TIMEOUT_MS with a button still pressed, the timeout handler
+    // will attempt recovery.
+    if (!config->no_taps && data->btn_cache) {
+        k_work_reschedule(&data->btn_timeout_work, K_MSEC(BTN_RELEASE_TIMEOUT_MS));
+    } else {
+        k_work_cancel_delayable(&data->btn_timeout_work);
+    }
+}
+
+static void pinnacle_btn_timeout_cb(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct pinnacle_data *data = CONTAINER_OF(dwork, struct pinnacle_data, btn_timeout_work);
+    const struct device *dev = data->dev;
+
+    if (!data->btn_cache) {
+        return;
+    }
+
+    // Check if the chip has pending data we missed (interrupt recovery).
+    uint8_t status;
+    int ret = pinnacle_seq_read(dev, PINNACLE_STATUS1, &status, 1);
+    if (ret == 0 && status != 0xFF && (status & PINNACLE_STATUS1_SW_DR)) {
+        // Chip has pending data - process it through the normal work path.
+        // This recovers from a missed or stuck interrupt.
+        set_int(dev, false);
+        k_work_submit(&data->work);
+        return;
+    }
+
+    // No pending data and button still pressed after timeout - force release.
+    LOG_WRN("Button stuck: forcing release (btn_cache=0x%02x)", data->btn_cache);
+
+    int last_btn = -1;
+    for (int i = 0; i < 3; i++) {
+        if (data->btn_cache & BIT(i)) {
+            last_btn = i;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (data->btn_cache & BIT(i)) {
+            input_report_key(dev, INPUT_BTN_0 + i, 0, i == last_btn, K_FOREVER);
+        }
+    }
+    data->btn_cache = 0;
+    data->last_btn = 0;
 }
 
 static void pinnacle_gpio_cb(const struct device *port, struct gpio_callback *cb, uint32_t pins) {
@@ -689,7 +749,8 @@ static int pinnacle_init(const struct device *dev) {
         LOG_DBG("Failed to update sleep interaval %d", ret);
     }
 
-    uint8_t feed_cfg2 = PINNACLE_FEED_CFG2_EN_IM | PINNACLE_FEED_CFG2_EN_BTN_SCRL;
+    uint8_t feed_cfg2 = PINNACLE_FEED_CFG2_EN_IM | PINNACLE_FEED_CFG2_EN_BTN_SCRL |
+                        PINNACLE_FEED_CFG2_DIS_GE;
     if (config->no_taps) {
         feed_cfg2 |= PINNACLE_FEED_CFG2_DIS_TAP;
     }
@@ -741,6 +802,7 @@ static int pinnacle_init(const struct device *dev) {
     }
 
     k_work_init(&data->work, pinnacle_work_cb);
+    k_work_init_delayable(&data->btn_timeout_work, pinnacle_btn_timeout_cb);
 
     pinnacle_write(dev, PINNACLE_FEED_CFG1, feed_cfg1);
 
@@ -754,6 +816,7 @@ static int pinnacle_init(const struct device *dev) {
 static int pinnacle_pm_action(const struct device *dev, enum pm_device_action action) {
     switch (action) {
     case PM_DEVICE_ACTION_SUSPEND:
+        k_work_cancel_delayable(&((struct pinnacle_data *)dev->data)->btn_timeout_work);
         pinnacle_set_shutdown(dev, true);
         return 0;
     case PM_DEVICE_ACTION_RESUME:
